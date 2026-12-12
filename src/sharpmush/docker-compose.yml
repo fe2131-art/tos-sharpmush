@@ -1,0 +1,251 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # SharpMUSH Game Server, packaged from
+    # the upstream project's official Docker
+    # Hub image sharpmush/sharpmush-
+    # allinone, version-pinned to the 1.2.0
+    # tag for amd64 and arm64 (verified from
+    # the Docker Hub API), not latest.
+    # Licence: Apache-2.0 (upstream LICENSE
+    # bundled verbatim as upstream-
+    # LICENSE.txt); SharpMUSH is developed
+    # by the SharpMUSH project and its name
+    # is a trademark of its owner; source is
+    # at
+    # https://github.com/SharpMUSH/SharpMUSH
+    # One container, no external database:
+    # the all-in-one image holds the game
+    # server, web portal, telnet connection
+    # server, renderer, NATS and Caddy, with
+    # the world in an embedded LMDB
+    # database. The download is large (about
+    # 660 MB).
+    image: sharpmush/sharpmush-allinone:1.2.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Everything SharpMUSH writes stays in
+    # this app's data folder on the NAS,
+    # mounted at /data: the LMDB world
+    # database (lightning/), automatic
+    # backups every 6 hours (backup/, 2
+    # kept), wiki assets, NATS JetStream
+    # data, the self-signed portal
+    # certificate and key (state/tls/, key
+    # mode 600), the first-boot setup code
+    # (state/setup-code, mode 600) and Caddy
+    # data. Deleting the app and this data
+    # folder removes all of it. Back up the
+    # whole folder to back up the game.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # Two ports are published because
+    # SharpMUSH has two services. The web
+    # portal (8000 inside the container) is
+    # at https://<NAS>:18958/. It uses a
+    # self-signed certificate created on
+    # first start, so the browser warns that
+    # the connection is not private; accept
+    # the warning to continue. Plain HTTP
+    # does not work: browsers run the portal
+    # only in a secure context. Telnet for
+    # MU* clients (4201 inside) is at
+    # <NAS>:19058 and is unencrypted, so
+    # passwords and game text cross the LAN
+    # in plain text. First start is guarded:
+    # until setup is finished the portal
+    # answers only the setup link printed in
+    # the container log
+    # (https://<NAS>:18958/?setup_code=...)
+    # and telnet stays closed; open that
+    # link and claim the administrator
+    # account. There is no default account
+    # or password. After setup, player
+    # registration and guest connections are
+    # open by upstream default, as in a
+    # public MUSH; the administrator can
+    # turn them off in the game
+    # configuration. Trusted LAN only: never
+    # forward ports 18958 or 19058 to the
+    # internet.
+    ports:
+      - "18958:8000"
+      - "19058:4201"
+    # No credential is packaged. Only the
+    # timezone and a loopback proxy bypass
+    # are set here; the start script below
+    # sets the rest. Third-party API
+    # disclosure: by default SharpMUSH sends
+    # no account or world data to any
+    # external service and has no telemetry
+    # or update check in this package (the
+    # upstream update agent is not
+    # included). Optional features an
+    # administrator enables can contact
+    # external services: package
+    # repositories over git when installing
+    # packages, Discord when a bot token is
+    # set, and any service game code or
+    # plugins are configured to call. This
+    # is disclosed in the .lang in all 26
+    # languages.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+    # Explicit unprivileged user uid/gid
+    # 1000. The upstream start script must
+    # start as root (it chowns /data and
+    # drops to the image's app user with
+    # setpriv), so this package replaces it
+    # with the equivalent start script
+    # below, adapted to run unprivileged
+    # from the start: no chown, no setpriv,
+    # the renderer socket and home directory
+    # under /data, the game server on
+    # loopback port 18080, NATS reached as
+    # localhost, and a self-signed
+    # certificate for the portal instead of
+    # a named site. The first-boot guard is
+    # kept: a random setup code (mode 600)
+    # gates the portal and telnet until the
+    # owner claims the administrator
+    # account. The program files are world-
+    # readable and world-executable, every
+    # listener is on an unprivileged port,
+    # and all writes stay under /data. No
+    # privileged mode, host networking or
+    # device access is needed.
+    user: "1000:1000"
+    # Start script (see above). It starts
+    # NATS, the renderer, the telnet
+    # connection server, the game server and
+    # Caddy, stops the container if any of
+    # them dies, and lifts the first-boot
+    # guard once /setup is finished, which
+    # also opens telnet on 4201.
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -euo pipefail
+        DATA=/data
+        STATE=$$DATA/state
+        export HOME=$$DATA/home
+        mkdir -p "$$STATE/guard" "$$STATE/tls" "$$DATA/run" "$$DATA/nats" "$$DATA/caddy" "$$HOME"
+        [ -s "$$STATE/tls/cert.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=SharpMUSH -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout "$$STATE/tls/key.pem" -out "$$STATE/tls/cert.pem" >/dev/null 2>&1
+        chmod 600 "$$STATE/tls/key.pem"
+        printf 'tls /data/state/tls/cert.pem /data/state/tls/key.pem\n' > "$$STATE/tls/tls.caddy"
+        export SHARPMUSH_SITE=":8000"
+        export SHARPMUSH_DEFAULT_SNI=localhost
+        export SHARPMUSH_SERVER_ADDRESS=127.0.0.1:18080
+        export Rendering__SocketPath=$$DATA/run/render.sock
+        guard_on() { [ ! -f "$$STATE/guard-lifted" ]; }
+        if guard_on; then
+          [ -s "$$STATE/setup-code" ] || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$STATE/setup-code"
+          chmod 600 "$$STATE/setup-code"
+          code=$$(cat "$$STATE/setup-code")
+          cat > "$$STATE/guard/guard.caddy" <<EOF
+        route {
+          @setup_link query setup_code=$$code
+          header @setup_link Set-Cookie "sharpmush_setup=$$code; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax"
+          redir @setup_link /setup 302
+          @locked {
+            not header Cookie *sharpmush_setup=$$code*
+            not path /health
+          }
+          respond @locked "This SharpMUSH server is waiting for its owner to finish setup. The setup link is in the server's log." 403
+        }
+        EOF
+          TELNET_PORT=14201
+        else
+          echo "# The guard is off." > "$$STATE/guard/guard.caddy"
+          TELNET_PORT=4201
+        fi
+        setup_needed() {
+          local reply
+          reply=$$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18080 && printf "GET /api/setup/status HTTP/1.0\r\nHost: localhost\r\nX-Forwarded-Proto: https\r\n\r\n" >&3 && cat <&3' 2>/dev/null) || true
+          case "$$reply" in
+            *'"needsSetup":false'*) return 1 ;;
+            *'"needsSetup":true'*) return 0 ;;
+            *) return 2 ;;
+          esac
+        }
+        declare -A pid
+        wait_for() {
+          local what=$$1 _
+          shift
+          for _ in $$(seq 1 120); do
+            "$$@" 2>/dev/null && return 0
+            sleep 1
+          done
+          echo "sharpmush-start: $$what did not come up" >&2
+          exit 1
+        }
+        start_connection() {
+          (cd /app/connection && exec env NATS_URL=nats://localhost:4222 ConnectionServer__TelnetPort="$$TELNET_PORT" ForwardedHeaders__KnownProxies__0=127.0.0.1 ./SharpMUSH.SocketServer) &
+          pid[connection]=$$!
+        }
+        nats-server -a :: -js -sd "$$DATA/nats" -m 8222 -c /etc/sharpmush/nats.conf &
+        pid[nats]=$$!
+        wait_for nats bash -c 'exec 3<>/dev/tcp/127.0.0.1/4222'
+        (cd /app/renderer && exec ./SharpMUSH.RenderingWorker) &
+        pid[renderer]=$$!
+        wait_for renderer test -S "$$DATA/run/render.sock"
+        start_connection
+        (cd /app/server && exec env NATS_URL=nats://localhost:4222 ASPNETCORE_URLS=http://127.0.0.1:18080 ForwardedHeaders__KnownProxies__0=127.0.0.1 SHARPMUSH_LIGHTNING_PATH="$$DATA/lightning" SHARPMUSH_LIGHTNING_SYNC=periodic SHARPMUSH_BACKUP_INTERVAL=6h SHARPMUSH_BACKUP_KEEP=2 SHARPMUSH_BACKUP_PATH="$$DATA/backup" Wiki__AssetRoot="$$DATA/wiki-assets" ASPNETCORE_Kestrel__Certificates__Default__Path= ASPNETCORE_Kestrel__Certificates__Default__Password= dotnet SharpMUSH.Server.dll) &
+        pid[server]=$$!
+        XDG_DATA_HOME=$$DATA/caddy XDG_CONFIG_HOME=$$DATA/caddy caddy run --config /etc/sharpmush/Caddyfile &
+        pid[caddy]=$$!
+        stop_all() {
+          kill -TERM "$${pid[@]}" 2>/dev/null || true
+          wait || true
+        }
+        trap 'stop_all; exit 0' TERM INT
+        if guard_on; then
+          echo
+          echo "  Finish setting up SharpMUSH in your browser (only this link gets in until you do)."
+          echo "  On your NAS, open https://<NAS-address>:18958/?setup_code=$$code"
+          echo "  Telnet opens on port 19058 once setup is finished."
+          echo
+        fi
+        while sleep 5; do
+          for name in "$${!pid[@]}"; do
+            if ! kill -0 "$${pid[$$name]}" 2>/dev/null; then
+              echo "sharpmush-start: $$name stopped; stopping the container so it restarts" >&2
+              stop_all
+              exit 1
+            fi
+          done
+          if guard_on; then
+            set +e; setup_needed; needed=$$?; set -e
+            if [ "$$needed" = 1 ]; then
+              echo "# The owner finished /setup; the guard is off." > "$$STATE/guard/guard.caddy"
+              XDG_DATA_HOME=$$DATA/caddy XDG_CONFIG_HOME=$$DATA/caddy caddy reload --config /etc/sharpmush/Caddyfile --address localhost:2019
+              touch "$$STATE/guard-lifted"
+              TELNET_PORT=4201
+              kill -TERM "$${pid[connection]}"
+              wait "$${pid[connection]}" 2>/dev/null || true
+              start_connection
+              echo "sharpmush-start: setup finished; the portal and telnet are open"
+            fi
+          fi
+        done
+    # Healthcheck sends a real HTTP request
+    # over bash /dev/tcp (the image has no
+    # curl or wget) to the game server's
+    # loopback /health endpoint and requires
+    # the healthy response. The long start
+    # period covers first-start world
+    # creation.
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", 'timeout 5 bash -c ''exec 3<>/dev/tcp/127.0.0.1/18080 && printf "GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && grep -q healthy <&3''']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+x-app-meta:
+  web:
+    port: 18958
+    protocol: https
